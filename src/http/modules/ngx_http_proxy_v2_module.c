@@ -260,6 +260,7 @@ typedef struct {
     unsigned                              shared:1;
     unsigned                              quiescing:1;
     unsigned                              refused:1;
+    unsigned                              preface_queued:1;
 #if (NGX_HTTP_CACHE)
     unsigned                              cached:1;
 #endif
@@ -447,7 +448,8 @@ static void ngx_http_proxy_v2_drop_chunk(ngx_http_proxy_v2_session_t *sess,
 static void ngx_http_proxy_v2_unref_chunk(ngx_http_proxy_v2_chunk_t *chunk,
     ngx_http_proxy_v2_session_t *sess);
 static void ngx_http_proxy_v2_release_data(ngx_http_proxy_v2_stream_t *stream);
-static void ngx_http_proxy_v2_free_chunks(ngx_http_proxy_v2_session_t *sess);
+static void ngx_http_proxy_v2_free_chunks(ngx_http_proxy_v2_session_t *sess,
+    ngx_uint_t keep_active);
 #if (NGX_HTTP_SSL)
 static void ngx_http_proxy_v2_ssl_save_session(ngx_connection_t *c);
 #endif
@@ -1597,9 +1599,22 @@ ngx_http_proxy_v2_body_output_filter(void *data, ngx_chain_t *in)
         stream->output_discarded = 1;
     }
 
-    /* the session writes the stream output along with other frames */
+    /*
+     * A shared session defers writes to the posted queue so requests
+     * arriving in the same event loop turn coalesce into one writev().
+     */
 
-    if (ngx_http_proxy_v2_session_write(sess) == NGX_ERROR) {
+    if (sess->shared && r->upstream->conf->send_timeout) {
+        if (in && stream->in) {
+            if (sess->connection->write->ready) {
+                ngx_post_event(sess->connection->write, &ngx_posted_events);
+
+            } else if (ngx_http_proxy_v2_compose(sess) != NGX_OK) {
+                return NGX_ERROR;
+            }
+        }
+
+    } else if (ngx_http_proxy_v2_session_write(sess) == NGX_ERROR) {
         return NGX_ERROR;
     }
 
@@ -6993,9 +7008,9 @@ ngx_http_proxy_v2_free_connection(ngx_http_request_t *r, ngx_http_upstream_t *u,
     ngx_http_proxy_v2_release_session(sess, r);
     ngx_http_proxy_v2_detach_stream(stream);
 
-    /* a connection kept alive does not keep read memory */
+    /* trim spare chunks while keeping the active chunk for keepalive reuse */
 
-    ngx_http_proxy_v2_free_chunks(sess);
+    ngx_http_proxy_v2_free_chunks(sess, u->keepalive);
 }
 
 
@@ -7155,6 +7170,10 @@ ngx_http_proxy_v2_session_idle(ngx_http_proxy_v2_session_t *sess)
                 sess->quiescing = 1;
 
                 ngx_add_timer(&sess->deadline, sess->deadline_timeout);
+
+                if (c->read->ready) {
+                    ngx_post_event(c->read, &ngx_posted_events);
+                }
             }
 
             if (ngx_http_proxy_v2_session_handle_events(sess) == NGX_OK) {
@@ -7172,7 +7191,7 @@ ngx_http_proxy_v2_session_idle(ngx_http_proxy_v2_session_t *sess)
     }
 
     sess->quiescing = 0;
-    ngx_http_proxy_v2_free_chunks(sess);
+    ngx_http_proxy_v2_free_chunks(sess, idle);
     ngx_http_proxy_v2_release_session(sess, NULL);
 
     if (idle && ngx_http_proxy_v2_session_cache(sess) == NGX_OK) {
@@ -7311,7 +7330,7 @@ ngx_http_proxy_v2_init_session(ngx_http_proxy_v2_session_t *sess,
     }
 #endif
 
-    if (sess->preface.pos != sess->preface.last) {
+    if (!sess->preface_queued) {
         /* queue the connection preface before the first request frames */
 
         if (ngx_http_proxy_v2_wire_add(sess, NULL, &sess->preface, NULL)
@@ -7319,6 +7338,8 @@ ngx_http_proxy_v2_init_session(ngx_http_proxy_v2_session_t *sess,
         {
             return NGX_ERROR;
         }
+
+        sess->preface_queued = 1;
     }
 
     if (ngx_http_proxy_v2_session_handle_events(sess) != NGX_OK) {
@@ -7868,14 +7889,13 @@ ngx_http_proxy_v2_session_handle_events(ngx_http_proxy_v2_session_t *sess)
     flags = (c->read->eof || c->read->error) ? NGX_CLOSE_EVENT : 0;
     /*
      * With edge-triggered events, the read event stays registered while
-     * the read gate is closed: the read handler returns early, and the
-     * read event is posted when the gate is reopened.  This avoids
-     * removing and adding the event for each gated chunk of input.
+     * the connection is readable: the read handler returns early when
+     * gated or idle, avoiding EPOLL_CTL_DEL/ADD churn across batches.
      */
 
     read = sess->read_status == NGX_OK
-           && (!sess->read_gated || (ngx_event_flags & NGX_USE_CLEAR_EVENT))
-           && ngx_http_proxy_v2_need_read(sess);
+           && ((ngx_event_flags & NGX_USE_CLEAR_EVENT)
+               || (!sess->read_gated && ngx_http_proxy_v2_need_read(sess)));
 
 #if (NGX_HTTP_SSL)
     if ((sess->read_status == NGX_OK || sess->read_status == NGX_DONE)
@@ -8511,19 +8531,12 @@ ngx_http_proxy_v2_unref_chunk(ngx_http_proxy_v2_chunk_t *chunk,
 
 
 static void
-ngx_http_proxy_v2_free_chunks(ngx_http_proxy_v2_session_t *sess)
+ngx_http_proxy_v2_free_chunks(ngx_http_proxy_v2_session_t *sess,
+    ngx_uint_t keep_active)
 {
     ngx_buf_t                    *b;
     ngx_http_proxy_v2_chunk_t    *chunk;
     ngx_http_proxy_v2_segment_t  *seg;
-
-    while (sess->free_segments) {
-        seg = sess->free_segments;
-        sess->free_segments = seg->next;
-        ngx_free(seg);
-    }
-
-    sess->nfree_segments = 0;
 
     while (sess->free_chunks) {
         chunk = sess->free_chunks;
@@ -8533,12 +8546,29 @@ ngx_http_proxy_v2_free_chunks(ngx_http_proxy_v2_session_t *sess)
 
     sess->nfree_chunks = 0;
 
+    if (!keep_active) {
+        while (sess->free_segments) {
+            seg = sess->free_segments;
+            sess->free_segments = seg->next;
+            ngx_free(seg);
+        }
+
+        sess->nfree_segments = 0;
+    }
+
     /* the current chunk is kept while the session holds data or input */
 
     b = &sess->buffer;
     chunk = sess->chunk;
 
     if (chunk == NULL || chunk->sess_refs || b->pos != b->last) {
+        return;
+    }
+
+    if (keep_active && chunk->refs == 0
+        && (size_t) (chunk->end - chunk->start)
+           <= NGX_HTTP_PROXY_V2_READ_BUFFER_SIZE)
+    {
         return;
     }
 
@@ -8893,7 +8923,7 @@ ngx_http_proxy_v2_cleanup(void *data)
 
     /* streams are detached: session chunks are freed or handed off */
 
-    ngx_http_proxy_v2_free_chunks(sess);
+    ngx_http_proxy_v2_free_chunks(sess, 0);
 
     if (sess->chunk) {
         ngx_http_proxy_v2_drop_chunk(sess, sess->chunk);
