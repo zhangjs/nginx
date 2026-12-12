@@ -4069,6 +4069,15 @@ ngx_http_proxy_v2_update_congestion(ngx_http_proxy_v2_session_t *sess)
 }
 
 
+static ngx_inline void
+ngx_http_proxy_v2_notify_frame(ngx_http_proxy_v2_stream_t *stream)
+{
+    if (stream->session->nattached > 1) {
+        ngx_http_proxy_v2_notify_read(stream);
+    }
+}
+
+
 static ngx_int_t
 ngx_http_proxy_v2_session_process_frame(ngx_http_proxy_v2_session_t *sess,
     ngx_buf_t *b)
@@ -4116,6 +4125,9 @@ ngx_http_proxy_v2_session_process_frame(ngx_http_proxy_v2_session_t *sess,
         rc = ngx_http_proxy_v2_stream_process_frame(stream, b, new_frame);
 
         if (rc != NGX_ERROR && rc != NGX_HTTP_PROXY_V2_STREAM_ERROR) {
+            /* partial DATA can be readable even on NGX_AGAIN */
+
+            ngx_http_proxy_v2_notify_frame(stream);
             return rc;
         }
 
@@ -4190,6 +4202,7 @@ ngx_http_proxy_v2_process_connection_frame(ngx_http_proxy_v2_session_t *sess,
             if (stream->id == 0) {
                 /* the stream will not be opened */
                 ngx_http_proxy_v2_fail_stream(stream, failure);
+                ngx_http_proxy_v2_notify_frame(stream);
                 continue;
             }
 
@@ -4208,6 +4221,7 @@ ngx_http_proxy_v2_process_connection_frame(ngx_http_proxy_v2_session_t *sess,
             }
 
             ngx_http_proxy_v2_fail_stream(stream, failure);
+            ngx_http_proxy_v2_notify_frame(stream);
         }
 
         return NGX_OK;
@@ -4733,6 +4747,7 @@ ngx_http_proxy_v2_limit_streams(ngx_http_proxy_v2_session_t *sess)
 
         ngx_http_proxy_v2_fail_stream(stream,
                                       NGX_HTTP_PROXY_V2_FAILURE_REFUSED);
+        ngx_http_proxy_v2_notify_frame(stream);
     }
 
     ngx_http_proxy_v2_session_update(sess);
@@ -7627,8 +7642,6 @@ ngx_http_proxy_v2_session_read_handler(ngx_event_t *ev)
     c = ev->data;
     sess = c->data;
 
-    /* this request supplies only the single-active log context */
-
     stream = ngx_http_proxy_v2_first_stream(sess);
 
     if (stream && !sess->shared) {
@@ -7647,7 +7660,10 @@ ngx_http_proxy_v2_session_read_handler(ngx_event_t *ev)
         return;
     }
 
-    ngx_http_proxy_v2_session_notify_read(sess);
+    if (sess->nattached == 1) {
+        ngx_http_proxy_v2_notify_read(stream);
+    }
+
     ngx_http_proxy_v2_session_update(sess);
 }
 
