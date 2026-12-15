@@ -21,14 +21,7 @@
 #define NGX_HTTP_PROXY_V2_MAX_EARLY_HINTS   16
 #define NGX_HTTP_PROXY_V2_WRITE_BATCH       262144
 
-/*
- * shared sessions: the connection window bounds DATA not consumed yet;
- * streams start with a small window for 0-RTT short responses without
- * head-of-line blocking from slow streams, and grow as fast streams consume
- */
-#define NGX_HTTP_PROXY_V2_SESSION_BUFFER    16777216
-#define NGX_HTTP_PROXY_V2_INIT_WINDOW       131072
-#define NGX_HTTP_PROXY_V2_MAX_STREAM_WINDOW 4194304
+#define NGX_HTTP_PROXY_V2_COMPACT_SLACK     16777216
 #define NGX_HTTP_PROXY_V2_CONTROL_BUDGET    16384
 #define NGX_HTTP_PROXY_V2_MAX_STREAM_ID     0x7fffffff
 
@@ -41,6 +34,22 @@
 
 /* an error confined to a stream (RFC 9113, Section 5.4.2) */
 #define NGX_HTTP_PROXY_V2_STREAM_ERROR      -10
+
+
+static u_char  ngx_http_proxy_v2_connection_start[] =
+    NGX_HTTP_V2_PREFACE
+
+    "\x00\x00\x12\x04\x00\x00\x00\x00\x00"     /* settings frame */
+    "\x00\x01\x00\x00\x00\x00"                 /* header table size */
+    "\x00\x02\x00\x00\x00\x00"                 /* disable push */
+    "\x00\x04\x00\x00\x00\x00"                 /* initial window size */
+
+    "\x00\x00\x04\x08\x00\x00\x00\x00\x00"     /* window update frame */
+    "\x00\x00\x00\x00";
+
+
+#define NGX_HTTP_PROXY_V2_PREFACE                                            \
+    (sizeof(ngx_http_proxy_v2_connection_start) - 1)
 
 
 typedef enum {
@@ -201,6 +210,7 @@ typedef struct {
     off_t                                 send_limit;
     ngx_uint_t                            cursor;
     ngx_buf_t                             preface;
+    u_char                                prefix[NGX_HTTP_PROXY_V2_PREFACE];
     size_t                                send_lowat;
 
 #if (NGX_HTTP_SSL)
@@ -216,6 +226,10 @@ typedef struct {
     ngx_str_t                             name;
     ngx_uint_t                            max_streams;
     ngx_uint_t                            peer_max_streams;
+
+    /* local receive windows advertised when the session was created */
+    size_t                                stream_window;
+    size_t                                connection_window;
 
     /* shared sessions: DATA consumed or discarded, not acked */
     size_t                                unacked;
@@ -675,37 +689,6 @@ ngx_module_t  ngx_http_proxy_v2_module = {
     NULL,                                  /* exit master */
     NGX_MODULE_V1_PADDING
 };
-
-
-static u_char  ngx_http_proxy_v2_connection_start[] =
-    "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"         /* connection preface */
-
-    "\x00\x00\x12\x04\x00\x00\x00\x00\x00"     /* settings frame */
-    "\x00\x01\x00\x00\x00\x00"                 /* header table size */
-    "\x00\x02\x00\x00\x00\x00"                 /* disable push */
-    "\x00\x04\x7f\xff\xff\xff"                 /* initial window */
-
-    "\x00\x00\x04\x08\x00\x00\x00\x00\x00"     /* window update frame */
-    "\x7f\xff\x00\x00";
-
-
-/*
- * A shared session grants windows as DATA is consumed: stream windows
- * start at NGX_HTTP_PROXY_V2_INIT_WINDOW and grow dynamically for fast
- * streams, while the connection window is raised to
- * NGX_HTTP_PROXY_V2_SESSION_BUFFER.
- */
-
-static u_char  ngx_http_proxy_v2_shared_start[] =
-    "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"         /* connection preface */
-
-    "\x00\x00\x12\x04\x00\x00\x00\x00\x00"     /* settings frame */
-    "\x00\x01\x00\x00\x00\x00"                 /* header table size */
-    "\x00\x02\x00\x00\x00\x00"                 /* disable push */
-    "\x00\x04\x00\x02\x00\x00"                 /* initial window */
-
-    "\x00\x00\x04\x08\x00\x00\x00\x00\x00"     /* window update frame */
-    "\x00\xff\x00\x01";
 
 
 ngx_int_t
@@ -3908,10 +3891,17 @@ ngx_http_proxy_v2_process_data(ngx_http_request_t *r,
 }
 
 
+static ngx_inline size_t
+ngx_http_proxy_v2_held(ngx_http_proxy_v2_session_t *sess)
+{
+    return sess->connection_window - sess->recv_window - sess->unacked;
+}
+
+
 static ngx_int_t
 ngx_http_proxy_v2_replenish_window(ngx_http_proxy_v2_stream_t *stream)
 {
-    size_t                        n, held, grow;
+    size_t                        n, held, grow, limit;
     ngx_http_request_t           *r;
     ngx_http_upstream_t          *u;
     ngx_http_proxy_v2_session_t  *sess;
@@ -3934,12 +3924,6 @@ ngx_http_proxy_v2_replenish_window(ngx_http_proxy_v2_stream_t *stream)
 
     if (sess->shared) {
 
-        /*
-         * A shared stream starts with a small window so short responses
-         * arrive in 0-RTT while slow streams cannot exhaust the connection
-         * window; fast streams whose downstream keeps up grow dynamically.
-         */
-
         if (stream->unacked < stream->window_target / 2) {
             return NGX_OK;
         }
@@ -3947,16 +3931,19 @@ ngx_http_proxy_v2_replenish_window(ngx_http_proxy_v2_stream_t *stream)
         n = stream->unacked;
         stream->unacked = 0;
 
-        if (stream->window_target < NGX_HTTP_PROXY_V2_MAX_STREAM_WINDOW
+        /* Limit growth without reducing a larger initial window. */
+        limit = ngx_min(sess->connection_window / 4,
+                        NGX_HTTP_PROXY_V2_MAX_STREAM_WINDOW);
+
+        if (stream->window_target < limit
             && stream->data_parsed > (off_t) stream->window_target
             && stream->data_size <= stream->window_target / 2)
         {
-            held = NGX_HTTP_PROXY_V2_SESSION_BUFFER - sess->recv_window
-                   - sess->unacked;
+            held = ngx_http_proxy_v2_held(sess);
             r = stream->connection.data;
             u = r ? r->upstream : NULL;
 
-            if (u && held < NGX_HTTP_PROXY_V2_SESSION_BUFFER / 2
+            if (u && held < sess->connection_window / 2
                 && (u->buffering
                     ? (!u->pipe->limit_rate
                        && (u->pipe->cacheable
@@ -3965,8 +3952,7 @@ ngx_http_proxy_v2_replenish_window(ngx_http_proxy_v2_stream_t *stream)
                     : (u->busy_bufs == NULL)))
             {
                 grow = ngx_min(stream->window_target * 3,
-                               NGX_HTTP_PROXY_V2_MAX_STREAM_WINDOW
-                               - stream->window_target);
+                               limit - stream->window_target);
                 stream->window_target += grow;
                 n += grow;
             }
@@ -4002,14 +3988,7 @@ ngx_http_proxy_v2_replenish_window(ngx_http_proxy_v2_stream_t *stream)
 static ngx_int_t
 ngx_http_proxy_v2_refill_window(ngx_http_proxy_v2_session_t *sess)
 {
-    size_t  n, threshold;
-
-    /*
-     * The connection window of a shared session is refilled only as DATA
-     * is consumed or discarded, so DATA queued for slow streams cannot
-     * exceed NGX_HTTP_PROXY_V2_SESSION_BUFFER.  When the remaining window
-     * is low, refill in smaller steps so active streams resume promptly.
-     */
+    size_t  n;
 
     if (!sess->shared) {
         return NGX_OK;
@@ -4017,15 +3996,16 @@ ngx_http_proxy_v2_refill_window(ngx_http_proxy_v2_session_t *sess)
 
     ngx_http_proxy_v2_update_congestion(sess);
 
-    threshold = sess->recv_window < NGX_HTTP_PROXY_V2_SESSION_BUFFER / 8
-                ? NGX_HTTP_PROXY_V2_INIT_WINDOW
-                : NGX_HTTP_PROXY_V2_SESSION_BUFFER / 16;
+    n = sess->unacked;
 
-    if (sess->unacked < threshold || sess->read_status != NGX_OK) {
+    if (n == 0 || sess->read_status != NGX_OK) {
         return NGX_OK;
     }
 
-    n = sess->unacked;
+    /* Slow streams may leave less than a full batch available. */
+    if (n < sess->connection_window / 16 && n < sess->recv_window) {
+        return NGX_OK;
+    }
 
     if (ngx_http_proxy_v2_send_window_update(sess, 0, n) != NGX_OK) {
         return NGX_ERROR;
@@ -4051,12 +4031,11 @@ ngx_http_proxy_v2_update_congestion(ngx_http_proxy_v2_session_t *sess)
      * being received, holds this much of the connection window.  Streams
      * opened while slow streams hold most of it would get the rest only:
      * a session is not used for new streams then, and requests go to
-     * other connections.  A single stream holds at most half of it.
+     * other connections.
      */
 
-    held = NGX_HTTP_PROXY_V2_SESSION_BUFFER - sess->recv_window - sess->unacked;
-
-    congested = (held >= NGX_HTTP_PROXY_V2_SESSION_BUFFER / 4 * 3);
+    held = ngx_http_proxy_v2_held(sess);
+    congested = (held >= sess->connection_window / 4 * 3);
 
     if (congested != sess->congested) {
         ngx_log_debug2(NGX_LOG_DEBUG_HTTP, sess->connection->log, 0,
@@ -4953,12 +4932,12 @@ ngx_http_proxy_v2_charge_window(ngx_http_proxy_v2_session_t *sess)
 
     sess->recv_window -= sess->rest;
 
-    /* a shared session refills its window as DATA is consumed */
-
     if (sess->shared) {
-        ngx_http_proxy_v2_update_congestion(sess);
+        /* This frame may spend the last credit after another stream read. */
+        return ngx_http_proxy_v2_refill_window(sess);
+    }
 
-    } else if (sess->recv_window < NGX_HTTP_V2_MAX_WINDOW / 4) {
+    if (sess->recv_window < NGX_HTTP_V2_MAX_WINDOW / 4) {
         n = NGX_HTTP_V2_MAX_WINDOW - sess->recv_window;
 
         if (ngx_http_proxy_v2_send_window_update(sess, 0, n) != NGX_OK) {
@@ -8411,7 +8390,7 @@ failed:
 static ngx_int_t
 ngx_http_proxy_v2_reset_buffer(ngx_http_proxy_v2_session_t *sess)
 {
-    size_t                      size;
+    size_t                      size, held;
     ngx_uint_t                  limit;
     ngx_buf_t                  *b;
     ngx_http_proxy_v2_chunk_t  *chunk;
@@ -8419,12 +8398,17 @@ ngx_http_proxy_v2_reset_buffer(ngx_http_proxy_v2_session_t *sess)
     /* all input is parsed; queued DATA or lent pipe bufs may pin the chunk */
 
     if (sess->shared) {
-        limit = NGX_HTTP_PROXY_V2_SESSION_BUFFER
+        /* Sparse DATA should not pin a large window's worth of chunks. */
+        held = ngx_http_proxy_v2_held(sess);
+        limit = ngx_min(sess->connection_window,
+                        held + NGX_HTTP_PROXY_V2_COMPACT_SLACK)
                 / NGX_HTTP_PROXY_V2_READ_BUFFER_SIZE
                 + 2 * sess->nattached + NGX_HTTP_PROXY_V2_FREE_CHUNKS + 2;
 
+        /* Compaction still needs at least one segment per packed chunk. */
         if (sess->nchunks >= limit
-            || sess->nsegments >= NGX_HTTP_PROXY_V2_MAX_SEGMENTS)
+            || (sess->nsegments >= NGX_HTTP_PROXY_V2_MAX_SEGMENTS
+                && sess->nsegments >= 2 * limit))
         {
             if (ngx_http_proxy_v2_compact_data(sess) != NGX_OK) {
                 return NGX_ERROR;
@@ -8655,6 +8639,8 @@ ngx_http_proxy_v2_ssl_save_session(ngx_connection_t *c)
 static ngx_http_proxy_v2_session_t *
 ngx_http_proxy_v2_get_session(ngx_http_request_t *r, ngx_http_upstream_t *u)
 {
+    uint32_t                      window;
+    ngx_buf_t                    *b;
     ngx_connection_t             *c;
     ngx_pool_cleanup_t           *cln;
     ngx_peer_connection_t        *pc;
@@ -8699,10 +8685,6 @@ ngx_http_proxy_v2_get_session(ngx_http_request_t *r, ngx_http_upstream_t *u)
     sess->last_out = &sess->out;
     sess->wire_last = &sess->wire;
 
-    sess->preface.start = ngx_http_proxy_v2_connection_start;
-    sess->preface.last = sess->preface.start
-                        + sizeof(ngx_http_proxy_v2_connection_start) - 1;
-
     /* a shared session needs the keepalive peer to be found */
 
     if (u->multiplex && ngx_http_proxy_v2_session_list(sess, pc) == NGX_OK) {
@@ -8726,15 +8708,33 @@ ngx_http_proxy_v2_get_session(ngx_http_request_t *r, ngx_http_upstream_t *u)
         sess->log.data = sess;
         sess->log.action = "processing upstream http2 connection";
 
-        sess->preface.start = ngx_http_proxy_v2_shared_start;
-        sess->preface.last = sess->preface.start
-                             + sizeof(ngx_http_proxy_v2_shared_start) - 1;
+        sess->connection_window = plcf->http2_connection_window_size;
+        sess->stream_window = ngx_min(plcf->http2_initial_window_size,
+                                      sess->connection_window);
+
+    } else {
+        sess->stream_window = NGX_HTTP_V2_MAX_WINDOW;
+        sess->connection_window = NGX_HTTP_V2_MAX_WINDOW;
     }
 
-    sess->preface.pos = sess->preface.start;
-    sess->preface.end = sess->preface.last;
-    sess->preface.memory = 1;
-    sess->preface.flush = 1;
+    b = &sess->preface;
+    b->start = sess->prefix;
+    b->pos = b->start;
+    b->end = ngx_cpymem(b->start, ngx_http_proxy_v2_connection_start,
+                        sizeof(sess->prefix));
+
+    b->last = b->end - NGX_HTTP_V2_FRAME_HEADER_SIZE - sizeof(window);
+    window = htonl(sess->stream_window);
+    ngx_memcpy(b->last - sizeof(window), &window, sizeof(window));
+
+    if (sess->connection_window > NGX_HTTP_V2_DEFAULT_WINDOW) {
+        b->last = b->end;
+        window = htonl(sess->connection_window - NGX_HTTP_V2_DEFAULT_WINDOW);
+        ngx_memcpy(b->last - sizeof(window), &window, sizeof(window));
+    }
+
+    b->memory = 1;
+    b->flush = 1;
 
     sess->peer_max_streams = NGX_MAX_UINT32_VALUE;
 
@@ -8744,8 +8744,7 @@ ngx_http_proxy_v2_get_session(ngx_http_request_t *r, ngx_http_upstream_t *u)
 
     sess->init_window = NGX_HTTP_V2_DEFAULT_WINDOW;
     sess->send_window = NGX_HTTP_V2_DEFAULT_WINDOW;
-    sess->recv_window = sess->shared ? NGX_HTTP_PROXY_V2_SESSION_BUFFER
-                                     : NGX_HTTP_V2_MAX_WINDOW;
+    sess->recv_window = sess->connection_window;
 
     return sess;
 }
@@ -8848,8 +8847,6 @@ ngx_http_proxy_v2_attach_stream(ngx_http_proxy_v2_session_t *sess,
         return NGX_ERROR;
     }
 
-    stream->recv_window = NGX_HTTP_V2_MAX_WINDOW;
-
 attach:
 
     /* the identifier is allocated when the stream is opened */
@@ -8858,12 +8855,9 @@ attach:
     stream->seq = ++sess->seq;
 
     stream->send_window = sess->init_window;
-
-    if (sess->shared) {
-        stream->recv_window = NGX_HTTP_PROXY_V2_INIT_WINDOW;
-        stream->window_target = NGX_HTTP_PROXY_V2_INIT_WINDOW;
-        stream->unacked = 0;
-    }
+    stream->recv_window = sess->stream_window;
+    stream->window_target = sess->stream_window;
+    stream->unacked = 0;
 
     stream->received_start = sess->received;
     stream->received = 0;

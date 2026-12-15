@@ -631,6 +631,24 @@ static ngx_command_t  ngx_http_proxy_commands[] = {
       offsetof(ngx_http_proxy_loc_conf_t, http2_max_streams),
       NULL },
 
+#if (NGX_HTTP_V2)
+
+    { ngx_string("proxy_http2_initial_window_size"),
+      NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
+      ngx_conf_set_size_slot,
+      NGX_HTTP_LOC_CONF_OFFSET,
+      offsetof(ngx_http_proxy_loc_conf_t, http2_initial_window_size),
+      NULL },
+
+    { ngx_string("proxy_http2_connection_window_size"),
+      NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
+      ngx_conf_set_size_slot,
+      NGX_HTTP_LOC_CONF_OFFSET,
+      offsetof(ngx_http_proxy_loc_conf_t, http2_connection_window_size),
+      NULL },
+
+#endif
+
 #if (NGX_HTTP_SSL)
 
     { ngx_string("proxy_ssl_session_reuse"),
@@ -3670,6 +3688,8 @@ ngx_http_proxy_create_loc_conf(ngx_conf_t *cf)
     conf->http_version = NGX_CONF_UNSET_UINT;
     conf->http2_multiplex = NGX_CONF_UNSET;
     conf->http2_max_streams = NGX_CONF_UNSET_UINT;
+    conf->http2_initial_window_size = NGX_CONF_UNSET_SIZE;
+    conf->http2_connection_window_size = NGX_CONF_UNSET_SIZE;
 
     conf->headers_hash_max_size = NGX_CONF_UNSET_UINT;
     conf->headers_hash_bucket_size = NGX_CONF_UNSET_UINT;
@@ -4098,6 +4118,33 @@ ngx_http_proxy_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
     }
 
 #if (NGX_HTTP_V2)
+    ngx_conf_merge_size_value(conf->http2_initial_window_size,
+                              prev->http2_initial_window_size, 128 * 1024);
+    ngx_conf_merge_size_value(conf->http2_connection_window_size,
+                              prev->http2_connection_window_size,
+                              16 * 1024 * 1024);
+
+    if (conf->http2_initial_window_size < NGX_HTTP_V2_DEFAULT_FRAME_SIZE
+        || conf->http2_initial_window_size
+           > NGX_HTTP_PROXY_V2_MAX_STREAM_WINDOW)
+    {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "\"proxy_http2_initial_window_size\" must be "
+                           "between %d and %d", NGX_HTTP_V2_DEFAULT_FRAME_SIZE,
+                           NGX_HTTP_PROXY_V2_MAX_STREAM_WINDOW);
+        return NGX_CONF_ERROR;
+    }
+
+    if (conf->http2_connection_window_size < NGX_HTTP_V2_DEFAULT_WINDOW
+        || conf->http2_connection_window_size > NGX_HTTP_V2_MAX_WINDOW)
+    {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "\"proxy_http2_connection_window_size\" must be "
+                           "between %d and %ud", NGX_HTTP_V2_DEFAULT_WINDOW,
+                           NGX_HTTP_V2_MAX_WINDOW);
+        return NGX_CONF_ERROR;
+    }
+
     if (conf->http_version == NGX_HTTP_VERSION_20) {
         conf->upstream.preserve_output = 1;
     }
