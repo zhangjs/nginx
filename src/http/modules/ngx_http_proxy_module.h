@@ -14,9 +14,6 @@
 #include <ngx_http.h>
 
 
-#define NGX_HTTP_PROXY_V2_MAX_STREAM_WINDOW  4194304
-
-
 typedef struct {
     ngx_array_t                    caches;  /* ngx_http_file_cache_t * */
 } ngx_http_proxy_main_conf_t;
@@ -62,6 +59,7 @@ typedef struct {
     ngx_array_t                   *cookie_paths;
     ngx_array_t                   *cookie_flags;
 
+    ngx_http_complex_value_t      *limit_rate;
     ngx_http_complex_value_t      *method;
     ngx_str_t                      location;
     ngx_str_t                      url;
@@ -78,8 +76,6 @@ typedef struct {
 
     ngx_flag_t                     http2_multiplex;
     ngx_uint_t                     http2_max_streams;
-    size_t                         http2_initial_window_size;
-    size_t                         http2_connection_window_size;
 
     ngx_uint_t                     headers_hash_max_size;
     ngx_uint_t                     headers_hash_bucket_size;
